@@ -85,16 +85,38 @@ class KernelBuilder:
 
         return slots
 
+    def build_hash_vector(self, val_hash_addr, tmp1, tmp2, round, i, hash_const_vecs):
+        """Vectorized hash function that processes 8 values in parallel"""
+        slots = []
+
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            # Use pre-allocated constant vectors
+            const1_vec = hash_const_vecs[hi][0]
+            const3_vec = hash_const_vecs[hi][1]
+
+            # Vector operations
+            slots.append(("valu", (op1, tmp1, val_hash_addr, const1_vec)))
+            slots.append(("valu", (op3, tmp2, val_hash_addr, const3_vec)))
+            slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
+
+            # Debug for each lane
+            for vi in range(VLEN):
+                slots.append(("debug", ("compare", val_hash_addr + vi, (round, i + vi, "hash_stage", hi))))
+
+        return slots
+
+
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Like reference_kernel2 but building actual instructions.
-        Scalar implementation using only scalar ALU and load/store.
+        Vectorized implementation using SIMD operations.
+        Processes VLEN (8) items at a time using vector instructions.
         """
         tmp1 = self.alloc_scratch("tmp1")
         tmp2 = self.alloc_scratch("tmp2")
         tmp3 = self.alloc_scratch("tmp3")
+
         # Scratch space addresses
         init_vars = [
             "rounds",
@@ -125,53 +147,108 @@ class KernelBuilder:
 
         body = []  # array of slots
 
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
+        # Vector scratch registers (8 words each)
+        vec_idx = self.alloc_scratch("vec_idx", VLEN)
+        vec_val = self.alloc_scratch("vec_val", VLEN)
+        vec_node_val = self.alloc_scratch("vec_node_val", VLEN)
+        vec_tmp1 = self.alloc_scratch("vec_tmp1", VLEN)
+        vec_tmp2 = self.alloc_scratch("vec_tmp2", VLEN)
+        vec_tmp3 = self.alloc_scratch("vec_tmp3", VLEN)
+
+        # Broadcast constants to vectors
+        vec_zero = self.alloc_scratch("vec_zero", VLEN)
+        vec_one = self.alloc_scratch("vec_one", VLEN)
+        vec_two = self.alloc_scratch("vec_two", VLEN)
+        vec_n_nodes = self.alloc_scratch("vec_n_nodes", VLEN)
+
+        body.append(("valu", ("vbroadcast", vec_zero, zero_const)))
+        body.append(("valu", ("vbroadcast", vec_one, one_const)))
+        body.append(("valu", ("vbroadcast", vec_two, two_const)))
+        body.append(("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"])))
+
+        # Pre-allocate hash constant vectors
+        hash_const_vecs = []
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            const1_vec = self.alloc_scratch(f"hash_const1_vec_{hi}", VLEN)
+            const3_vec = self.alloc_scratch(f"hash_const3_vec_{hi}", VLEN)
+            body.append(("valu", ("vbroadcast", const1_vec, self.scratch_const(val1))))
+            body.append(("valu", ("vbroadcast", const3_vec, self.scratch_const(val3))))
+            hash_const_vecs.append((const1_vec, const3_vec))
+
+        # Scalar temporaries for address calculation and node value loads
+
         tmp_addr = self.alloc_scratch("tmp_addr")
+        tmp_idx_scalar = self.alloc_scratch("tmp_idx_scalar")
+        tmp_node_val_scalar = self.alloc_scratch("tmp_node_val_scalar")
 
         for round in range(rounds):
-            for i in range(batch_size):
+            # Process batch in chunks of VLEN (8)
+            for i in range(0, batch_size, VLEN):
                 i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
+
+                # Vector load: idx_vec = mem[inp_indices_p + i : inp_indices_p + i + VLEN]
                 body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
+                body.append(("load", ("vload", vec_idx, tmp_addr)))
+                for vi in range(VLEN):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, i + vi, "idx"))))
+
+                # Vector load: val_vec = mem[inp_values_p + i : inp_values_p + i + VLEN]
                 body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
+                body.append(("load", ("vload", vec_val, tmp_addr)))
+                for vi in range(VLEN):
+                    body.append(("debug", ("compare", vec_val + vi, (round, i + vi, "val"))))
+
+                # Load node values - irregular memory access, need scalar loads
+                # node_val_vec[vi] = mem[forest_values_p + idx_vec[vi]] for each vi
+                for vi in range(VLEN):
+                    # tmp_idx_scalar = idx_vec[vi]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], vec_idx + vi)))
+                    body.append(("load", ("load", vec_node_val + vi, tmp_addr)))
+                    body.append(("debug", ("compare", vec_node_val + vi, (round, i + vi, "node_val"))))
+
+                # val_vec = val_vec ^ node_val_vec
+                body.append(("valu", ("^", vec_val, vec_val, vec_node_val)))
+
+                # val_vec = myhash(val_vec) - vectorized hash
+                body.extend(self.build_hash_vector(vec_val, vec_tmp1, vec_tmp2, round, i, hash_const_vecs))
+                for vi in range(VLEN):
+                    body.append(("debug", ("compare", vec_val + vi, (round, i + vi, "hashed_val"))))
+
+                # idx_vec = 2*idx_vec + (1 if val_vec % 2 == 0 else 2)
+                # tmp1 = val_vec % 2
+                body.append(("valu", ("%", vec_tmp1, vec_val, vec_two)))
+                # tmp1 = (tmp1 == 0)
+                body.append(("valu", ("==", vec_tmp1, vec_tmp1, vec_zero)))
+                # tmp3 = select(tmp1, 1, 2)
+                body.append(("flow", ("vselect", vec_tmp3, vec_tmp1, vec_one, vec_two)))
+                # idx_vec = idx_vec * 2
+                body.append(("valu", ("*", vec_idx, vec_idx, vec_two)))
+                # idx_vec = idx_vec + tmp3
+                body.append(("valu", ("+", vec_idx, vec_idx, vec_tmp3)))
+                for vi in range(VLEN):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, i + vi, "next_idx"))))
+
+                # idx_vec = 0 if idx_vec >= n_nodes else idx_vec
+                # tmp1 = (idx_vec < n_nodes)
+                body.append(("valu", ("<", vec_tmp1, vec_idx, vec_n_nodes)))
+                # idx_vec = select(tmp1, idx_vec, 0)
+                body.append(("flow", ("vselect", vec_idx, vec_tmp1, vec_idx, vec_zero)))
+                for vi in range(VLEN):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, i + vi, "wrapped_idx"))))
+
+                # Vector store: mem[inp_indices_p + i : inp_indices_p + i + VLEN] = idx_vec
                 body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
+                body.append(("store", ("vstore", tmp_addr, vec_idx)))
+
+                # Vector store: mem[inp_values_p + i : inp_values_p + i + VLEN] = val_vec
                 body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+                body.append(("store", ("vstore", tmp_addr, vec_val)))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
         # Required to match with the yield in reference_kernel2
         self.instrs.append({"flow": [("pause",)]})
+
 
 BASELINE = 147734
 
